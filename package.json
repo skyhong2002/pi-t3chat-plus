@@ -22,7 +22,9 @@
   "scripts": {
     "test": "node --test \"test/*.test.ts\"",
     "quota": "node quota-server.ts",
-    "quota:install": "sh scripts/install-quota-agent.sh"
+    "quota:install": "sh scripts/install-agent.sh quota",
+    "proxy": "node proxy-server.ts",
+    "proxy:install": "sh scripts/install-agent.sh proxy"
   },
   "keywords": [
     "pi-package",
