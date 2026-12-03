@@ -1,13 +1,28 @@
 {
-  "name": "pi-t3chat",
-  "version": "1.0.0",
+  "name": "pi-t3chat-plus",
+  "version": "1.1.0",
   "type": "module",
   "private": false,
-  "description": "pi-t3chat — t3.chat extension for Pi coding agent. 50+ frontier AI models (Claude Fable-5, GPT-5.6, Gemini 3.5, Grok 4.3, DeepSeek V4, Llama 4, Qwen 3) via t3.chat subscription. TLS impersonation, dynamic model discovery, tool calling, MCP wrapper tools.",
+  "description": "pi-t3chat-plus — maintained fork of pi-t3chat: t3.chat models in the Pi coding agent, fixes for the current t3.chat bundle, and a local quota endpoint that T3 Code can show under Usage → Limits.",
   "author": "Vibhek Soni",
+  "contributors": [
+    "Sky Hong"
+  ],
   "license": "MIT",
+  "homepage": "https://github.com/skyhong2002/pi-t3chat-plus#readme",
+  "bugs": {
+    "url": "https://github.com/skyhong2002/pi-t3chat-plus/issues"
+  },
   "publishConfig": {
     "access": "public"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.ts\"",
+    "quota": "node quota-server.ts",
+    "quota:install": "sh scripts/install-quota-agent.sh"
   },
   "keywords": [
     "pi-package",
@@ -67,28 +82,37 @@
     "model-discovery",
     "dynamic-models",
     "reverse-engineering",
-    "protocol-analysis"
+    "protocol-analysis",
+    "t3-code",
+    "t3code",
+    "usage-limits",
+    "quota"
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/vibheksoni/pi-t3chat.git"
+    "url": "git+https://github.com/skyhong2002/pi-t3chat-plus.git"
   },
   "pi": {
     "extensions": [
       "./index.ts"
     ],
-    "image": "https://raw.githubusercontent.com/vibheksoni/pi-t3chat/main/assets/showcase.png"
+    "image": "https://raw.githubusercontent.com/skyhong2002/pi-t3chat-plus/main/assets/showcase.png"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-ai": "*"
   },
   "peerDependenciesMeta": {
-    "@earendil-works/pi-coding-agent": { "optional": true },
-    "@earendil-works/pi-ai": { "optional": true }
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-ai": {
+      "optional": true
+    }
   },
   "files": [
     "*.ts",
+    "scripts/",
     "assets/",
     "README.md",
     "LICENSE"

@@ -6,11 +6,11 @@
 
 <sub>pi-t3chat running in Pi — 50+ frontier models via t3.chat subscription</sub>
 
-# pi-t3chat
+# pi-t3chat-plus
 
 ### t3.chat models in [Pi](https://github.com/earendil-works/pi-coding-agent) — 50+ frontier AI models via your t3.chat subscription
 
-[![GitHub stars](https://img.shields.io/github/stars/vibheksoni/pi-t3chat?style=flat-square&color=blue)](https://github.com/vibheksoni/pi-t3chat)
+[![GitHub stars](https://img.shields.io/github/stars/skyhong2002/pi-t3chat-plus?style=flat-square&color=blue)](https://github.com/skyhong2002/pi-t3chat-plus)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](https://opensource.org/licenses/MIT)
 [![Models: 50+](https://img.shields.io/badge/Models-50+-blueviolet?style=flat-square)](#models)
 [![TLS: Chrome 142](https://img.shields.io/badge/TLS-Chrome_142-orange?style=flat-square)](#tls-impersonation)
@@ -20,6 +20,16 @@
 </div>
 
 ---
+
+## About this fork
+
+**pi-t3chat-plus** is a maintained fork of [vibheksoni/pi-t3chat](https://github.com/vibheksoni/pi-t3chat) (MIT). It tracks upstream and adds:
+
+- **Works with the current t3.chat bundle** — model parsing handles the new field order, cost helpers, `Set`-wrapped feature lists and the `model-helpers` chunk; legacy models are hidden.
+- **Correct usage numbers** — t3.chat now answers tRPC calls as a streamed JSONL batch; upstream read it as all zeros. `t3chat-status` now shows the 4-hour base and monthly allowances with reset times.
+- **Ephemeral requests** — agent turns no longer pile up as threads in your t3.chat sidebar.
+- **`PI_CODING_AGENT_DIR` support** — an isolated Pi install keeps its own t3.chat login.
+- **Local quota endpoint** — [`quota-server.ts`](#t3-code-usage-limits) serves your t3.chat limits on `127.0.0.1`, in the format [T3 Code](https://github.com/pingdotgg/t3code) reads as an HTTP usage source.
 
 ## Overview
 
@@ -79,14 +89,14 @@ The model discovers tools on-demand through a multi-round loop (max 6 rounds), r
 ### Git (recommended)
 
 ```bash
-pi extension add https://github.com/vibheksoni/pi-t3chat.git
+pi extension add https://github.com/skyhong2002/pi-t3chat-plus.git
 ```
 
 ### Local dev
 
 ```bash
-git clone https://github.com/vibheksoni/pi-t3chat.git
-cd pi-t3chat
+git clone https://github.com/skyhong2002/pi-t3chat-plus.git
+cd pi-t3chat-plus
 pi extension add .
 ```
 
@@ -104,7 +114,7 @@ pi extension add .
 | Command | Description |
 |---------|-------------|
 | `/login t3chat` | Sign in using t3.chat cookies |
-| `t3chat-status` | Show auth status, credits, and subscription |
+| `t3chat-status` | Show auth status, credits, 4-hour and monthly usage with reset times |
 | `t3chat-logout` | Sign out and clear stored credentials |
 | `t3chat-refresh` | Refresh model catalog from t3.chat |
 
@@ -123,6 +133,59 @@ Run `t3chat-refresh` after new models are added to t3.chat.
 | `fast` | Efficient open model |
 | 50+ more | Anthropic, Google, OpenAI, xAI, DeepSeek, Meta, Alibaba, Xiaomi, MiniMax, Moonshot, GLM, InclusionAI |
 
+## T3 Code usage limits
+
+`quota-server.ts` is a small standalone server (no Pi session needed) that reads your t3.chat limits with the stored login and serves them on loopback:
+
+| Path | Returns |
+|------|---------|
+| `GET /quota` | T3 Code HTTP quota source (`version: 1`) with a **Base (4h)** and a **Monthly** window |
+| `GET /status` | Normalized numbers: balance, tier, usage band, both windows with reset times |
+| `GET /healthz` | `{"ok":true}` |
+
+Readings are cached for 60 seconds, and when t3.chat is briefly unreachable the last good reading is served for up to 15 minutes (marked `X-Quota-Stale: true`). The server only listens on `127.0.0.1` and refuses requests whose `Host` is not loopback.
+
+### Run it
+
+Requires Node 22.18+ (it runs the TypeScript directly) and a git checkout of this repo with `npm install` done — Node will not run TypeScript from inside `node_modules`, so an npm-installed copy cannot host the server.
+
+```bash
+PI_T3CHAT_QUOTA_INSTANCE=pi-t3chat node quota-server.ts
+curl http://127.0.0.1:18318/quota
+```
+
+On macOS, keep it running as a launchd agent:
+
+```bash
+scripts/install-quota-agent.sh --instance pi-t3chat            # add --agent-dir DIR for an isolated Pi install
+scripts/install-quota-agent.sh --uninstall
+```
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `PI_T3CHAT_QUOTA_PORT` | `18318` | Port on `127.0.0.1` |
+| `PI_T3CHAT_QUOTA_INSTANCE` | — | T3 Code provider instance id that spends this quota; `/quota?instance=<id>` overrides it |
+| `PI_T3CHAT_QUOTA_TOKEN` | — | When set, requests need `Authorization: Bearer <token>` |
+| `PI_T3CHAT_QUOTA_TTL` | `60` | Seconds to cache a reading (15–3600) |
+| `PI_CODING_AGENT_DIR` | — | Pi agent dir holding `pi-t3chat-auth/credentials.json` (defaults to `~/.config/pi-t3chat-auth`) |
+
+### Add it to T3 Code
+
+Settings → Providers → Usage providers → **Add HTTP source**, URL `http://127.0.0.1:18318/quota` (put the token in the key field if you set one). Or in `~/.t3/userdata/settings.json`:
+
+```json
+"usageLimitSources": {
+  "t3chat": {
+    "kind": "http",
+    "label": "T3 Chat",
+    "url": "http://127.0.0.1:18318/quota",
+    "enabled": true
+  }
+}
+```
+
+With `PI_T3CHAT_QUOTA_INSTANCE` set to the id of your Pi provider instance in T3 Code, the bars show under **Usage → Limits** and in the details of threads running on that provider.
+
 ## TLS Impersonation
 
 t3.chat blocks requests with non-browser TLS fingerprints. This extension uses [wreq-js](https://github.com/sqdshguy/wreq-js) — a Node.js/TypeScript HTTP client powered by native Rust [wreq](https://github.com/0x676e67/wreq) bindings — to impersonate Chrome 142's TLS/JA3/HTTP2 fingerprint on every request.
@@ -130,7 +193,7 @@ t3.chat blocks requests with non-browser TLS fingerprints. This extension uses [
 ## File Structure
 
 ```
-pi-t3chat/
+pi-t3chat-plus/
 ├── index.ts     — Pi extension entry point, provider registration, commands
 ├── proxy.ts     — OpenAI-compatible HTTP proxy → t3.chat SSE
 ├── chat.ts      — t3.chat SSE streaming via wreq-js
@@ -140,6 +203,10 @@ pi-t3chat/
 ├── catalog.ts   — Model discovery by scraping t3.chat JS bundles
 ├── models.ts    — Model resolution (name → ID lookup)
 ├── usage.ts     — Credit tracking via tRPC endpoints
+├── quota.ts     — t3.chat usage → T3 Code HTTP quota format
+├── quota-server.ts — Standalone loopback quota endpoint
+├── scripts/install-quota-agent.sh — macOS launchd installer for the quota endpoint
+├── test/        — node --test suite
 ├── auth.ts      — Cookie-based credential storage
 ├── config.ts    — Chat config options
 └── package.json — Package metadata
@@ -160,4 +227,4 @@ pi-t3chat/
 
 ## License
 
-MIT
+MIT — © 2026 Vibhek Soni (original pi-t3chat), © 2026 Sky Hong (fork changes). See [LICENSE](LICENSE).
