@@ -8,7 +8,7 @@
  *
  * Tries wreq-js (TLS impersonation) first, falls back to standard fetch.
  */
-import { logError } from "./log";
+import { logError } from "./log.ts";
 
 export interface ModelInfo {
   id: string;

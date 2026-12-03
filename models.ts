@@ -5,7 +5,7 @@
  * Falls back to pass-through if no catalog entry matches.
  */
 
-import type { ModelInfo } from "./catalog";
+import type { ModelInfo } from "./catalog.ts";
 
 export interface ResolvedModel {
   modelId: string;
@@ -17,7 +17,7 @@ export interface ResolvedModel {
 export async function resolveModelName(
   modelName: string,
 ): Promise<ResolvedModel> {
-  const { getCachedCatalog } = await import("./catalog");
+  const { getCachedCatalog } = await import("./catalog.ts");
   const catalog = await getCachedCatalog();
   if (!catalog) return { modelId: modelName, label: modelName };
 

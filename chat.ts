@@ -7,8 +7,8 @@
  *
  * Tries wreq-js (TLS impersonation) first, falls back to standard fetch.
  */
-import { parseSSEStream, parseSSEData, type SSEEvent } from "./sse";
-import { defaultConfig, type ChatConfig } from "./config";
+import { parseSSEStream, parseSSEData, type SSEEvent } from "./sse.ts";
+import { defaultConfig, type ChatConfig } from "./config.ts";
 
 export type ContentPart =
   | { type: "text"; text: string }
@@ -35,7 +35,7 @@ export type ChatEvent =
   | { kind: "tool_output"; id: string; output: string }
   | { kind: "image"; base64Data: string; mimeType: string }
   | { kind: "image_url"; url: string }
-  | { kind: "finish"; reason: "stop" | "tool_calls" | "length" | "content_filter" }
+  | { kind: "finish"; reason: "stop" | "tool_calls" | "length" | "content_filter"; synthetic?: boolean }
   | { kind: "error"; message: string };
 
 export interface ChatRequest {
@@ -50,9 +50,12 @@ export interface ChatRequest {
 }
 
 export class T3ChatError extends Error {
-  constructor(message: string, public readonly status?: number) {
+  readonly status?: number;
+
+  constructor(message: string, status?: number) {
     super(message);
     this.name = "T3ChatError";
+    this.status = status;
   }
 }
 
@@ -171,19 +174,21 @@ export async function* streamChat(req: ChatRequest): AsyncGenerator<ChatEvent> {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
   };
 
-  let resp: { ok: boolean; status: number; text: () => Promise<string>; body: ReadableStream<Uint8Array> | null };
+  type ChatResponse = { ok: boolean; status: number; text: () => Promise<string>; body: ReadableStream<Uint8Array> | null };
+  let resp: ChatResponse;
   try {
-    let wreqResp: { ok: boolean; status: number; text: () => Promise<string>; body: ReadableStream<Uint8Array> | null } | null = null;
+    let wreqResp: ChatResponse | null = null;
     try {
       const wreq = await import("wreq-js");
       if (typeof wreq.fetch === "function") {
-        wreqResp = await wreq.fetch(`${T3_BASE_URL}/api/chat`, {
+        // wreq-js types its body as node:stream/web's ReadableStream; at runtime it is the same web stream.
+        wreqResp = (await wreq.fetch(`${T3_BASE_URL}/api/chat`, {
           method: "POST",
           headers,
           body,
           signal,
           browser: "chrome_142",
-        });
+        })) as unknown as ChatResponse;
       }
     } catch {}
     if (wreqResp) {
@@ -224,7 +229,7 @@ export async function* streamChat(req: ChatRequest): AsyncGenerator<ChatEvent> {
       yield mapped;
     }
     if (!sawFinish) {
-      yield { kind: "finish", reason: sawToolCalls ? "tool_calls" : "stop" };
+      yield { kind: "finish", reason: sawToolCalls ? "tool_calls" : "stop", synthetic: true };
     }
     return;
   }
@@ -250,7 +255,7 @@ export async function* streamChat(req: ChatRequest): AsyncGenerator<ChatEvent> {
       yield mapped;
     }
     if (!sawFinish) {
-      yield { kind: "finish", reason: sawToolCalls ? "tool_calls" : "stop" };
+      yield { kind: "finish", reason: sawToolCalls ? "tool_calls" : "stop", synthetic: true };
     }
     return;
   }
@@ -267,7 +272,7 @@ export async function* streamChat(req: ChatRequest): AsyncGenerator<ChatEvent> {
   }
 
   if (!sawFinish) {
-    yield { kind: "finish", reason: sawToolCalls ? "tool_calls" : "stop" };
+    yield { kind: "finish", reason: sawToolCalls ? "tool_calls" : "stop", synthetic: true };
   }
 }
 

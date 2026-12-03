@@ -1,5 +1,5 @@
-import type { OpenAIToolDef } from "./tools";
-import { parseToolCalls, stripToolBlocks } from "./tools";
+import type { OpenAIToolDef } from "./tools.ts";
+import { parseToolCalls, stripToolBlocks } from "./tools.ts";
 
 const WRAPPER_LIST_MCPS = "list_mcps";
 const WRAPPER_LIST_TOOLS = "list_mcp_tools";

@@ -75,6 +75,21 @@ function extractText(json: Record<string, unknown>): string {
   return "";
 }
 
+/** t3.chat (AI SDK UI stream) reports failures as { type: "error", errorText } or { error }. */
+function errorMessage(json: Record<string, unknown>): string {
+  for (const value of [json.errorText, json.error, json.message]) {
+    if (typeof value === "string" && value.trim()) return value;
+    if (value && typeof value === "object") {
+      const nested = (value as Record<string, unknown>).message;
+      if (typeof nested === "string" && nested.trim()) return nested;
+      try {
+        return JSON.stringify(value);
+      } catch {}
+    }
+  }
+  return "t3.chat reported an error";
+}
+
 export function parseSSEData(data: string): SSEEvent {
   try {
     const json = JSON.parse(data) as Record<string, unknown>;
@@ -100,6 +115,8 @@ export function parseSSEData(data: string): SSEEvent {
         return { type: "tool-input-available", id: json.id as string, input: json.input as string };
       case "tool-output-available":
         return { type: "tool-output-available", id: json.id as string, output: json.output as string };
+      case "error":
+        return { type: "error", message: errorMessage(json) };
       case "image-gen":
         return { type: "image-url", url: (json.url as string ?? json.content as string ?? "") };
       default:
@@ -110,7 +127,7 @@ export function parseSSEData(data: string): SSEEvent {
           return { type: "image-url", url: (json.imageUrl ?? json.image_url) as string };
         }
         if (json.error) {
-          return { type: "error", message: json.error as string };
+          return { type: "error", message: errorMessage(json) };
         }
         return { type: "unknown", raw: data };
     }
