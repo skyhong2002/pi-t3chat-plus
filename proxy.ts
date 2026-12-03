@@ -1,18 +1,19 @@
 /**
  * OpenAI-compatible HTTP proxy → t3.chat SSE.
  *
- * Binds at 127.0.0.1:42101 (or fallback port). Accepts standard
- * /v1/chat/completions and /v1/models requests, translates to
- * t3.chat's /api/chat SSE format.
+ * Binds at 127.0.0.1:42101 (or a fallback port; strict mode fails instead).
+ * Accepts standard /v1/chat/completions and /v1/models requests, translates
+ * to t3.chat's /api/chat SSE format. Used inside Pi (random per-session
+ * secret) and by proxy-server.ts (fixed secret from a key file).
  *
  * Uses wreq-js for TLS impersonation on all t3.chat requests.
  */
 import * as crypto from "crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "http";
-import { streamChat, type ChatHistoryItem } from "./chat";
-import { resolveModelName, getDefaultModel, getCanonicalModels } from "./models";
-import { loadCredentials, type T3Credentials } from "./auth";
-import { getCachedCatalog } from "./catalog";
+import { streamChat, T3ChatError, type ChatEvent, type ChatHistoryItem, type ChatRequest } from "./chat.ts";
+import { resolveModelName, getDefaultModel, getCanonicalModels, type ResolvedModel } from "./models.ts";
+import { loadCredentials, type T3Credentials } from "./auth.ts";
+import { getCachedCatalog } from "./catalog.ts";
 import {
   type OpenAIToolDef,
   ToolRegistry,
@@ -25,7 +26,7 @@ import {
   stripToolBlocks,
   normalizeStreamedToolCalls,
   toolCorrectionPrompt,
-} from "./tools";
+} from "./tools.ts";
 import {
   splitMcpTools,
   mcpWrapperSystemPrompt,
@@ -33,14 +34,24 @@ import {
   handleWrapperCalls,
   wrapperResultsToUserMessage,
   MAX_WRAPPER_ROUNDS,
-} from "./mcp";
-import { logInfo } from "./log";
-import { estimateTokens, estimatePromptTokens, buildUsage } from "./tokens";
+} from "./mcp.ts";
+import { logInfo, logWarn } from "./log.ts";
+import { estimateTokens, estimatePromptTokens, buildUsage } from "./tokens.ts";
 
 const T3_PROXY_HOST = "127.0.0.1";
 const T3_PROXY_PORT = 42101;
 
-export const PROXY_SECRET: string = crypto.randomBytes(32).toString("hex");
+/** Bearer secret clients must present. Random per process unless setProxySecret() replaces it. */
+export let PROXY_SECRET: string = crypto.randomBytes(32).toString("hex");
+
+export function setProxySecret(secret: string): void {
+  if (typeof secret !== "string" || secret.length === 0) throw new Error("proxy secret must be a non-empty string");
+  PROXY_SECRET = secret;
+}
+
+export function getProxySecret(): string {
+  return PROXY_SECRET;
+}
 
 export let proxyCredentials: T3Credentials | null = null;
 export function setProxyCredentials(creds: T3Credentials | null): void {
@@ -68,24 +79,129 @@ interface ChatCompletionRequest {
   store?: boolean;
 }
 
-function openAIError(status: number, message: string): { status: number; body: string; contentType: string } {
+function openAIError(status: number, message: string, code: string | null = null): { status: number; body: string; contentType: string } {
   return {
     status,
-    body: JSON.stringify({ error: { message, type: "t3chat_error", param: null, code: null } }),
+    body: JSON.stringify({ error: { message, type: "t3chat_error", param: null, code } }),
     contentType: "application/json",
   };
 }
 
-async function authorizeRequest(req: IncomingMessage): Promise<{ status: number; body: string; contentType: string } | null> {
-  const authHeader = (req.headers.authorization ?? "") as string;
-  if (!authHeader.startsWith("Bearer ")) {
+function sendError(res: ServerResponse, status: number, message: string, code: string | null = null): void {
+  const err = openAIError(status, message, code);
+  res.writeHead(err.status, { "Content-Type": err.contentType });
+  res.end(err.body);
+}
+
+/** Constant-time check of an Authorization header against the proxy secret. */
+export function isAuthorized(header: string | undefined, secret: string): boolean {
+  if (!secret || typeof header !== "string" || !header.startsWith("Bearer ")) return false;
+  const presentedBuf = Buffer.from(header.slice("Bearer ".length), "utf8");
+  const secretBuf = Buffer.from(secret, "utf8");
+  return presentedBuf.length === secretBuf.length && crypto.timingSafeEqual(presentedBuf, secretBuf);
+}
+
+function authorizeRequest(req: IncomingMessage, secret: string): { status: number; body: string; contentType: string } | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
     return { status: 401, body: JSON.stringify({ error: { message: "Unauthorized: missing Authorization header.", type: "t3chat_error" } }), contentType: "application/json" };
   }
-  const presented = authHeader.slice("Bearer ".length);
-  const presentedBuf = Buffer.from(presented, "utf8");
-  const secretBuf = Buffer.from(PROXY_SECRET, "utf8");
-  if (presentedBuf.length === secretBuf.length && crypto.timingSafeEqual(presentedBuf, secretBuf)) return null;
+  if (isAuthorized(authHeader, secret)) return null;
   return { status: 401, body: JSON.stringify({ error: { message: "Unauthorized: Invalid Bearer token.", type: "t3chat_error" } }), contentType: "application/json" };
+}
+
+/** A t3.chat failure, carrying the HTTP status the proxy answers with. */
+export class UpstreamError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "UpstreamError";
+    this.status = status;
+  }
+}
+
+/**
+ * A t3.chat 4xx passes through; a t3.chat 5xx or any other status, a network
+ * failure, or a stream that fails mid-way becomes 502.
+ */
+export function toUpstreamError(error: unknown): UpstreamError {
+  if (error instanceof UpstreamError) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof T3ChatError && error.status !== undefined) {
+    const passthrough = error.status >= 400 && error.status < 500;
+    return new UpstreamError(passthrough ? error.status : 502, message);
+  }
+  return new UpstreamError(502, `t3.chat request failed: ${message}`);
+}
+
+export type ChatFn = (req: ChatRequest) => AsyncIterable<ChatEvent>;
+
+/** Seams for the network-facing parts, so tests can stub t3.chat. */
+export interface ProxyDeps {
+  chat: ChatFn;
+  resolveModel: (name: string) => Promise<ResolvedModel>;
+  listModelIds: () => Promise<string[]>;
+  loadCredentials: () => T3Credentials | null;
+  secret: () => string;
+  /** Called for each failed upstream request (the standalone server logs them; Pi already shows the error). */
+  onUpstreamError: (error: UpstreamError) => void;
+  /**
+   * When set, every 5xx the proxy would answer with is sent with this status
+   * instead. Behind an HAProxy that marks a server down on any 5xx, a t3.chat
+   * failure must not take the whole engine (and every other model) with it.
+   */
+  serverErrorStatus?: number;
+}
+
+const defaultDeps: ProxyDeps = {
+  chat: streamChat,
+  resolveModel: resolveModelName,
+  listModelIds: async () => {
+    const catalog = await getCachedCatalog();
+    return catalog ? [...catalog.byId.keys()] : getCanonicalModels();
+  },
+  loadCredentials,
+  secret: getProxySecret,
+  onUpstreamError: () => {},
+};
+
+/**
+ * Wraps a t3.chat event stream: throws on in-stream "error" events and on a
+ * stream that ends without producing anything, and calls onStart once the
+ * first real event arrives (so callers can hold back response headers).
+ */
+async function* upstreamEvents(chat: ChatFn, req: ChatRequest, onStart: () => void): AsyncGenerator<ChatEvent> {
+  let produced = false;
+  let iterator: AsyncIterator<ChatEvent>;
+  try {
+    iterator = chat(req)[Symbol.asyncIterator]();
+  } catch (error) {
+    throw toUpstreamError(error);
+  }
+  try {
+    while (true) {
+      let step: IteratorResult<ChatEvent>;
+      try {
+        step = await iterator.next();
+      } catch (error) {
+        throw toUpstreamError(error);
+      }
+      if (step.done) return;
+      const ev = step.value;
+      if (ev.kind === "error") {
+        throw new UpstreamError(502, `t3.chat stream error: ${ev.message}`);
+      }
+      if (ev.kind === "finish" && ev.synthetic && !produced) {
+        throw new UpstreamError(502, "t3.chat ended the response without any output");
+      }
+      produced = true;
+      onStart();
+      yield ev;
+    }
+  } finally {
+    try { await iterator.return?.(); } catch {}
+  }
 }
 
 function getBody(req: IncomingMessage): Promise<string> {
@@ -97,7 +213,21 @@ function getBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+/** Builds the proxy's request handler; omitted deps use the real t3.chat client. */
+export function createProxyHandler(overrides: Partial<ProxyDeps> = {}): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
+  const deps: ProxyDeps = { ...defaultDeps, ...overrides };
+  const replacement = deps.serverErrorStatus;
+  if (replacement === undefined) return (req, res) => handleRequest(deps, req, res);
+  return (req, res) => {
+    const writeHead = res.writeHead;
+    res.writeHead = function (this: ServerResponse, status: number, ...rest: unknown[]) {
+      return (writeHead as (...args: unknown[]) => ServerResponse).call(this, status >= 500 ? replacement : status, ...rest);
+    } as ServerResponse["writeHead"];
+    return handleRequest(deps, req, res);
+  };
+}
+
+async function handleRequest(deps: ProxyDeps, req: IncomingMessage, res: ServerResponse): Promise<void> {
   try {
     const url = new URL(req.url ?? "/", `http://${T3_PROXY_HOST}`);
 
@@ -107,7 +237,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
 
-    const authErr = await authorizeRequest(req);
+    const authErr = authorizeRequest(req, deps.secret());
     if (authErr) {
       res.writeHead(authErr.status, { "Content-Type": authErr.contentType });
       res.end(authErr.body);
@@ -115,8 +245,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
 
     if (url.pathname === "/v1/models" || url.pathname === "/models") {
-      const catalog = await getCachedCatalog();
-      const modelIds = catalog ? [...catalog.byId.keys()] : getCanonicalModels();
+      const modelIds = await deps.listModelIds();
       const data = modelIds.map((id) => ({ id, object: "model", created: Math.floor(Date.now() / 1000), owned_by: "t3chat" }));
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ object: "list", data }));
@@ -146,7 +275,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         return;
       }
 
-      const diskCreds = loadCredentials();
+      const diskCreds = deps.loadCredentials();
       const creds = diskCreds ?? proxyCredentials;
       if (!creds) {
         res.writeHead(503, { "Content-Type": "application/json" });
@@ -155,7 +284,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       }
 
       const requestedModel = requestBody.model || getDefaultModel();
-      const resolved = await resolveModelName(requestedModel);
+      const resolved = await deps.resolveModel(requestedModel);
       logInfo(`t3chat-proxy: model=${requestedModel} → id=${resolved.modelId}`);
 
       const toolsRaw: OpenAIToolDef[] | null = (requestBody.tools && requestBody.tools.length > 0) ? requestBody.tools : null;
@@ -213,11 +342,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       const isStreaming = requestBody.stream !== false;
 
       if (isStreaming) {
-        res.writeHead(200, {
-          "Content-Type": "text/event-stream",
-          "Cache-Control": "no-cache",
-          Connection: "keep-alive",
-        });
+        // Headers wait for the first upstream event, so a failure before it can still carry a status.
+        const begin = () => {
+          if (res.headersSent) return;
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+          });
+        };
 
         const responseId = `chatcmpl-${crypto.randomUUID()}`;
         const abort = new AbortController();
@@ -228,32 +361,45 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
             await streamWithTools({
               res, responseId, requestedModel, creds, resolvedModelId: resolved.modelId,
               messages, toolsRaw: regularToolsRaw ?? [], mcpGroups, signal: abort.signal,
+              chat: deps.chat, begin,
             });
           } else {
             await streamDirect({
               res, responseId, requestedModel, creds, resolvedModelId: resolved.modelId,
-              messages, signal: abort.signal,
+              messages, signal: abort.signal, chat: deps.chat, begin,
             });
           }
         } catch (error) {
-          const errorMessage = error instanceof Error ? error.message : "Unknown error";
+          const upstream = toUpstreamError(error);
+          if (!abort.signal.aborted) deps.onUpstreamError(upstream);
           try {
-            res.write(`data: ${JSON.stringify({ error: { message: errorMessage } })}\n\n`);
-            res.write("data: [DONE]\n\n");
-            res.end();
+            if (!res.headersSent) {
+              sendError(res, upstream.status, upstream.message, "upstream_error");
+            } else if (!res.writableEnded) {
+              res.write(`data: ${JSON.stringify({ error: { message: upstream.message, type: "t3chat_error", code: "upstream_error" } })}\n\n`);
+              res.write("data: [DONE]\n\n");
+              res.end();
+            }
           } catch {}
         }
       } else {
-        if (hasTools) {
-          await nonStreamingWithTools({
-            res, requestedModel, creds, resolvedModelId: resolved.modelId,
-            messages, toolsRaw: regularToolsRaw ?? [], mcpGroups,
-          });
-        } else {
-          await nonStreamingDirect({
-            res, requestedModel, creds, resolvedModelId: resolved.modelId,
-            messages,
-          });
+        try {
+          if (hasTools) {
+            await nonStreamingWithTools({
+              res, requestedModel, creds, resolvedModelId: resolved.modelId,
+              messages, toolsRaw: regularToolsRaw ?? [], mcpGroups, chat: deps.chat,
+            });
+          } else {
+            await nonStreamingDirect({
+              res, requestedModel, creds, resolvedModelId: resolved.modelId,
+              messages, chat: deps.chat,
+            });
+          }
+        } catch (error) {
+          const upstream = toUpstreamError(error);
+          deps.onUpstreamError(upstream);
+          if (!res.headersSent) sendError(res, upstream.status, upstream.message, "upstream_error");
+          else res.destroy();
         }
       }
       return;
@@ -264,8 +410,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     try {
-      res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: { message } }));
+      if (!res.headersSent) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message } }));
+      } else {
+        res.destroy();
+      }
     } catch {}
   }
 }
@@ -278,6 +428,20 @@ interface StreamCtx {
   resolvedModelId: string;
   messages: ChatHistoryItem[];
   signal: AbortSignal;
+  chat: ChatFn;
+  /** Sends the 200 SSE headers; idempotent. */
+  begin: () => void;
+}
+
+function sseChunk(ctx: StreamCtx, chunk: Record<string, unknown>): void {
+  ctx.begin();
+  ctx.res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+}
+
+function sseDone(ctx: StreamCtx): void {
+  ctx.begin();
+  ctx.res.write("data: [DONE]\n\n");
+  ctx.res.end();
 }
 
 async function streamDirect(ctx: StreamCtx): Promise<void> {
@@ -286,47 +450,47 @@ async function streamDirect(ctx: StreamCtx): Promise<void> {
   let finishReason: "stop" | "tool_calls" | "length" | "content_filter" | null = null;
   let completionText = "";
 
-  for await (const ev of streamChat({
+  for await (const ev of upstreamEvents(ctx.chat, {
     cookies: ctx.creds.cookies,
     convexSessionId: ctx.creds.convexSessionId,
     model: ctx.resolvedModelId,
     messages: ctx.messages,
     signal: ctx.signal,
-  })) {
+  }, ctx.begin)) {
     const role = firstChunkSent ? undefined : "assistant";
 
     if (ev.kind === "text") {
       completionText += ev.text;
-      ctx.res.write(`data: ${JSON.stringify({
+      sseChunk(ctx, {
         id: ctx.responseId, object: "chat.completion.chunk",
         created: Math.floor(Date.now() / 1000), model: ctx.requestedModel,
         choices: [{ index: 0, delta: role ? { role, content: ev.text } : { content: ev.text }, finish_reason: null }],
-      })}\n\n`);
+      });
       firstChunkSent = true;
     } else if (ev.kind === "reasoning") {
-      ctx.res.write(`data: ${JSON.stringify({
+      sseChunk(ctx, {
         id: ctx.responseId, object: "chat.completion.chunk",
         created: Math.floor(Date.now() / 1000), model: ctx.requestedModel,
         choices: [{ index: 0, delta: role ? { role, reasoning: ev.text } : { reasoning: ev.text }, finish_reason: null }],
-      })}\n\n`);
+      });
       firstChunkSent = true;
     } else if (ev.kind === "tool_call_start") {
       toolCallIndex += 1;
       const baseDelta = { tool_calls: [{ index: toolCallIndex, id: ev.id, type: "function", function: { name: ev.name, arguments: "" } }] };
       const delta = firstChunkSent ? baseDelta : { role: "assistant", ...baseDelta };
-      ctx.res.write(`data: ${JSON.stringify({
+      sseChunk(ctx, {
         id: ctx.responseId, object: "chat.completion.chunk",
         created: Math.floor(Date.now() / 1000), model: ctx.requestedModel,
         choices: [{ index: 0, delta, finish_reason: null }],
-      })}\n\n`);
+      });
       firstChunkSent = true;
     } else if (ev.kind === "tool_call_args") {
       if (toolCallIndex < 0) continue;
-      ctx.res.write(`data: ${JSON.stringify({
+      sseChunk(ctx, {
         id: ctx.responseId, object: "chat.completion.chunk",
         created: Math.floor(Date.now() / 1000), model: ctx.requestedModel,
         choices: [{ index: 0, delta: { tool_calls: [{ index: toolCallIndex, function: { arguments: ev.argsDelta } }] }, finish_reason: null }],
-      })}\n\n`);
+      });
     } else if (ev.kind === "finish") {
       finishReason = ev.reason;
     }
@@ -335,14 +499,13 @@ async function streamDirect(ctx: StreamCtx): Promise<void> {
   const finalReason = finishReason ?? (toolCallIndex >= 0 ? "tool_calls" : "stop");
   const promptTokens = estimatePromptTokens(ctx.messages);
   const completionTokens = estimateTokens(completionText);
-  ctx.res.write(`data: ${JSON.stringify({
+  sseChunk(ctx, {
     id: ctx.responseId, object: "chat.completion.chunk",
     created: Math.floor(Date.now() / 1000), model: ctx.requestedModel,
     choices: [{ index: 0, delta: {}, finish_reason: finalReason }],
     usage: buildUsage(promptTokens, completionTokens),
-  })}\n\n`);
-  ctx.res.write("data: [DONE]\n\n");
-  ctx.res.end();
+  });
+  sseDone(ctx);
 }
 
 interface ToolStreamCtx extends StreamCtx {
@@ -365,13 +528,13 @@ async function streamWithTools(ctx: ToolStreamCtx): Promise<void> {
     let reasoning = "";
     const accumulator = new ToolCallDeltaAccumulator();
 
-    for await (const ev of streamChat({
+    for await (const ev of upstreamEvents(ctx.chat, {
       cookies: ctx.creds.cookies,
       convexSessionId: ctx.creds.convexSessionId,
       model: ctx.resolvedModelId,
       messages,
       signal: ctx.signal,
-    })) {
+    }, ctx.begin)) {
       if (ev.kind === "text") { text += ev.text; completionText += ev.text; }
       else if (ev.kind === "reasoning") reasoning += ev.text;
       else if (ev.kind === "tool_call_start") {
@@ -399,36 +562,35 @@ async function streamWithTools(ctx: ToolStreamCtx): Promise<void> {
 
         if (normalizedToolCalls.length > 0) {
           if (reasoning) {
-            ctx.res.write(`data: ${JSON.stringify({
+            sseChunk(ctx, {
               id: ctx.responseId, object: "chat.completion.chunk",
               created: Math.floor(Date.now() / 1000), model: ctx.requestedModel,
               choices: [{ index: 0, delta: { role: "assistant", reasoning, reasoning_text: reasoning, reasoning_content: reasoning }, finish_reason: null }],
-            })}\n\n`);
+            });
           }
           const cleanedText = stripToolBlocks(wrapperResult.passthroughText);
           if (cleanedText) {
-            ctx.res.write(`data: ${JSON.stringify({
+            sseChunk(ctx, {
               id: ctx.responseId, object: "chat.completion.chunk",
               created: Math.floor(Date.now() / 1000), model: ctx.requestedModel,
               choices: [{ index: 0, delta: { role: "assistant", content: cleanedText }, finish_reason: null }],
-            })}\n\n`);
+            });
           }
           for (let i = 0; i < normalizedToolCalls.length; i++) {
             const tc = normalizedToolCalls[i];
-            ctx.res.write(`data: ${JSON.stringify({
+            sseChunk(ctx, {
               id: ctx.responseId, object: "chat.completion.chunk",
               created: Math.floor(Date.now() / 1000), model: ctx.requestedModel,
               choices: [{ index: 0, delta: { tool_calls: [{ index: i, id: tc.id, type: "function", function: { name: tc.name, arguments: tc.arguments } }] }, finish_reason: null }],
-            })}\n\n`);
+            });
           }
-          ctx.res.write(`data: ${JSON.stringify({
+          sseChunk(ctx, {
             id: ctx.responseId, object: "chat.completion.chunk",
             created: Math.floor(Date.now() / 1000), model: ctx.requestedModel,
             choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
             usage: buildUsage(estimatePromptTokens(ctx.messages), estimateTokens(completionText)),
-          })}\n\n`);
-          ctx.res.write("data: [DONE]\n\n");
-          ctx.res.end();
+          });
+          sseDone(ctx);
           return;
         }
       }
@@ -446,35 +608,34 @@ async function streamWithTools(ctx: ToolStreamCtx): Promise<void> {
 
     if (normalizedToolCalls.length > 0) {
       if (reasoning) {
-        ctx.res.write(`data: ${JSON.stringify({
+        sseChunk(ctx, {
           id: ctx.responseId, object: "chat.completion.chunk",
           created: Math.floor(Date.now() / 1000), model: ctx.requestedModel,
           choices: [{ index: 0, delta: { role: "assistant", reasoning, reasoning_text: reasoning, reasoning_content: reasoning }, finish_reason: null }],
-        })}\n\n`);
+        });
       }
       if (cleanedText) {
-        ctx.res.write(`data: ${JSON.stringify({
+        sseChunk(ctx, {
           id: ctx.responseId, object: "chat.completion.chunk",
           created: Math.floor(Date.now() / 1000), model: ctx.requestedModel,
           choices: [{ index: 0, delta: { role: "assistant", content: cleanedText }, finish_reason: null }],
-        })}\n\n`);
+        });
       }
       for (let i = 0; i < normalizedToolCalls.length; i++) {
         const tc = normalizedToolCalls[i];
-        ctx.res.write(`data: ${JSON.stringify({
+        sseChunk(ctx, {
           id: ctx.responseId, object: "chat.completion.chunk",
           created: Math.floor(Date.now() / 1000), model: ctx.requestedModel,
           choices: [{ index: 0, delta: { tool_calls: [{ index: i, id: tc.id, type: "function", function: { name: tc.name, arguments: tc.arguments } }] }, finish_reason: null }],
-        })}\n\n`);
+        });
       }
-      ctx.res.write(`data: ${JSON.stringify({
+      sseChunk(ctx, {
         id: ctx.responseId, object: "chat.completion.chunk",
         created: Math.floor(Date.now() / 1000), model: ctx.requestedModel,
         choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
         usage: buildUsage(estimatePromptTokens(ctx.messages), estimateTokens(completionText)),
-      })}\n\n`);
-      ctx.res.write("data: [DONE]\n\n");
-      ctx.res.end();
+      });
+      sseDone(ctx);
       return;
     }
 
@@ -486,27 +647,26 @@ async function streamWithTools(ctx: ToolStreamCtx): Promise<void> {
     }
 
     if (reasoning) {
-      ctx.res.write(`data: ${JSON.stringify({
+      sseChunk(ctx, {
         id: ctx.responseId, object: "chat.completion.chunk",
         created: Math.floor(Date.now() / 1000), model: ctx.requestedModel,
         choices: [{ index: 0, delta: { role: "assistant", reasoning, reasoning_text: reasoning, reasoning_content: reasoning }, finish_reason: null }],
-      })}\n\n`);
+      });
     }
     if (cleanedText) {
-      ctx.res.write(`data: ${JSON.stringify({
+      sseChunk(ctx, {
         id: ctx.responseId, object: "chat.completion.chunk",
         created: Math.floor(Date.now() / 1000), model: ctx.requestedModel,
         choices: [{ index: 0, delta: { role: "assistant", content: cleanedText }, finish_reason: null }],
-      })}\n\n`);
+      });
     }
-    ctx.res.write(`data: ${JSON.stringify({
+    sseChunk(ctx, {
         id: ctx.responseId, object: "chat.completion.chunk",
         created: Math.floor(Date.now() / 1000), model: ctx.requestedModel,
         choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
         usage: buildUsage(estimatePromptTokens(ctx.messages), estimateTokens(completionText)),
-      })}\n\n`);
-    ctx.res.write("data: [DONE]\n\n");
-    ctx.res.end();
+      });
+    sseDone(ctx);
     return;
   }
 }
@@ -517,7 +677,10 @@ interface NonStreamCtx {
   creds: T3Credentials;
   resolvedModelId: string;
   messages: ChatHistoryItem[];
+  chat: ChatFn;
 }
+
+const noop = () => {};
 
 async function nonStreamingDirect(ctx: NonStreamCtx): Promise<void> {
   let collected = "";
@@ -526,12 +689,12 @@ async function nonStreamingDirect(ctx: NonStreamCtx): Promise<void> {
   const collectedToolCalls: TC[] = [];
   let currentTC: TC | null = null;
 
-  for await (const ev of streamChat({
+  for await (const ev of upstreamEvents(ctx.chat, {
     cookies: ctx.creds.cookies,
     convexSessionId: ctx.creds.convexSessionId,
     model: ctx.resolvedModelId,
     messages: ctx.messages,
-  })) {
+  }, noop)) {
     if (ev.kind === "text") collected += ev.text;
     else if (ev.kind === "tool_call_start") {
       currentTC = { id: ev.id, name: ev.name, args: "" };
@@ -580,12 +743,12 @@ async function nonStreamingWithTools(ctx: NonStreamToolCtx): Promise<void> {
     let reasoning = "";
     const accumulator = new ToolCallDeltaAccumulator();
 
-    for await (const ev of streamChat({
+    for await (const ev of upstreamEvents(ctx.chat, {
       cookies: ctx.creds.cookies,
       convexSessionId: ctx.creds.convexSessionId,
       model: ctx.resolvedModelId,
       messages,
-    })) {
+    }, noop)) {
       if (ev.kind === "text") { text += ev.text; completionText += ev.text; }
       else if (ev.kind === "reasoning") reasoning += ev.text;
       else if (ev.kind === "tool_call_start") {
@@ -701,13 +864,28 @@ async function nonStreamingWithTools(ctx: NonStreamToolCtx): Promise<void> {
 
 let serverInstance: ReturnType<typeof createServer> | null = null;
 
-export function startProxy(port: number = T3_PROXY_PORT): Promise<number> {
+export interface StartProxyOptions {
+  /** Fail on EADDRINUSE instead of falling back to a random port. */
+  strict?: boolean;
+  /** Log failed upstream requests through log.ts (off inside Pi, which shows the error itself). */
+  logUpstreamErrors?: boolean;
+  /** Answer with this status instead of any 5xx (see ProxyDeps.serverErrorStatus). */
+  serverErrorStatus?: number;
+}
+
+export function startProxy(port: number = T3_PROXY_PORT, options: StartProxyOptions = {}): Promise<number> {
   if (serverInstance) return Promise.resolve((serverInstance.address() as { port: number }).port);
 
   return new Promise((resolve, reject) => {
-    const srv = createServer(handleRequest);
+    const handler = createProxyHandler({
+      ...(options.logUpstreamErrors
+        ? { onUpstreamError: (e: UpstreamError) => logWarn(`t3chat-proxy: upstream ${e.status}: ${e.message}`) }
+        : {}),
+      ...(options.serverErrorStatus !== undefined ? { serverErrorStatus: options.serverErrorStatus } : {}),
+    });
+    const srv = createServer((req, res) => void handler(req, res));
     srv.on("error", (err: NodeJS.ErrnoException) => {
-      if (err.code === "EADDRINUSE") {
+      if (err.code === "EADDRINUSE" && !options.strict && !srv.listening) {
         srv.listen(0, T3_PROXY_HOST, () => {
           const addr = srv.address() as { port: number };
           serverInstance = srv;
@@ -725,9 +903,17 @@ export function startProxy(port: number = T3_PROXY_PORT): Promise<number> {
   });
 }
 
-export function stopProxy(): void {
-  if (serverInstance) {
-    try { serverInstance.close(); } catch {}
-    serverInstance = null;
-  }
+/** Stops the proxy; the promise settles once the listener is closed. */
+export function stopProxy(): Promise<void> {
+  const srv = serverInstance;
+  serverInstance = null;
+  if (!srv) return Promise.resolve();
+  return new Promise((resolve) => {
+    try {
+      srv.close(() => resolve());
+      srv.closeIdleConnections();
+    } catch {
+      resolve();
+    }
+  });
 }
