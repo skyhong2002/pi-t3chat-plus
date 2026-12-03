@@ -20,7 +20,9 @@ const APP_DIR_NAME = "pi-t3chat-auth";
 const CREDS_FILENAME = "credentials.json";
 
 export function getCredentialsDir(): string {
-  return path.join(os.homedir(), ".config", APP_DIR_NAME);
+  return process.env.PI_CODING_AGENT_DIR
+    ? path.join(process.env.PI_CODING_AGENT_DIR, APP_DIR_NAME)
+    : path.join(os.homedir(), ".config", APP_DIR_NAME);
 }
 
 export function getCredentialsPath(): string {
