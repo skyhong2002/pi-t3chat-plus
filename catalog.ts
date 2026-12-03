@@ -114,7 +114,7 @@ function extractJsChunks(html: string): string[] {
 
 async function fetchJsChunk(chunkPath: string): Promise<string> {
   const fn = await getFetchFn();
-  const resp = await fn(`${T3_BASE}/${chunkPath}`);
+  const resp = await fn(new URL(chunkPath, T3_BASE).href);
   if (!resp.ok) return "";
   return await resp.text();
 }
@@ -123,44 +123,40 @@ function parseModelsFromJs(js: string): ModelInfo[] {
   const models: ModelInfo[] = [];
   const seen = new Set<string>();
 
-  const modelRe = /\{id:`([^`]+)`,.*?name:`([^`]*)`.*?provider:`([^`]*)`.*?developer:`([^`]*)`.*?shortDescription:`([^`]*)`.*?fullDescription:`([^`]*)`.*?(?:requiresPro:(true|false)).*?(?:premium:(true|false)).*?(?:disabled:(true|false)).*?(?:legacy:(true|false))/gs;
-  let m: RegExpExecArray | null;
+  const modelStarts = [...js.matchAll(/\{id:`([^`]+)`,(?:aaIdentifier:`[^`]*`,)?name:`([^`]*)`,provider:`([^`]*)`/g)];
 
-  while ((m = modelRe.exec(js)) !== null) {
-    const id = m[1];
-    const name = m[2];
+  for (const [index, start] of modelStarts.entries()) {
+    const [, id, name, provider] = start;
+    if (seen.has(id) || /[/ $]/.test(id)) continue;
 
-    if (seen.has(id)) continue;
-    if (id.includes("/") || id.includes("$") || id.includes(" ")) continue;
+    const block = js.slice(start.index, modelStarts[index + 1]?.index);
+    const legacy = extractBoolField(block, "legacy");
+    const disabled = extractBoolField(block, "disabled");
+    if (legacy === undefined || disabled === undefined) continue;
 
     seen.add(id);
 
-    const block = m[0];
-    const provider = m[3] || guessProvider(id);
-    const developer = m[4] || provider;
-    const requiresPro = m[7] === "true";
-    const premium = m[8] === "true";
-    const disabled = m[9] === "true";
-    const legacy = m[10] === "true";
+    const developer = extractStringField(block, "developer") ?? provider;
+    const requiresPro = extractBoolField(block, "requiresPro") ?? false;
+    const premium = extractBoolField(block, "premium") ?? false;
     const creditAmount = extractNumberField(block, "creditAmount") ?? 0;
 
-    const costMatch = /cost:\{input:([^,}]+),output:([^,}]+)(?:,fixed:([^}]+))?\}/.exec(block);
-    const cacheMatch = /cacheRead:([^,}]+),cacheWrite:([^,}]+)/.exec(block);
+    const costBlock = /cost:(?:[\w$]+\()?\{([^}]+)\}/.exec(block)?.[1] ?? "";
     const cost = {
-      input: costMatch ? parseFloat(costMatch[1]) : 0,
-      output: costMatch ? parseFloat(costMatch[2]) : 0,
-      cacheRead: cacheMatch ? parseFloat(cacheMatch[1]) : 0,
-      cacheWrite: cacheMatch ? parseFloat(cacheMatch[2]) : 0,
-      fixed: costMatch?.[3] ? parseFloat(costMatch[3]) : 0,
+      input: readCost(costBlock, "input"),
+      output: readCost(costBlock, "output"),
+      cacheRead: readCost(costBlock, "cacheRead"),
+      cacheWrite: readCost(costBlock, "cacheWrite"),
+      fixed: readCost(costBlock, "fixed"),
     };
 
-    const appLimitsMatch = /app:\{maxInputTokens:(\d+),maxOutputTokens:(\d+)/.exec(block);
-    const providerLimitsMatch = /provider:\{maxInputTokens:(\d+),maxOutputTokens:(\d+)/.exec(block);
+    const appLimitsMatch = /app:\{maxInputTokens:([\de+.-]+),maxOutputTokens:([\de+.-]+)/.exec(block);
+    const providerLimitsMatch = /provider:\{maxInputTokens:([\de+.-]+),maxOutputTokens:([\de+.-]+)/.exec(block);
     const limits = {
-      appMaxInputTokens: appLimitsMatch ? parseInt(appLimitsMatch[1]) : 0,
-      appMaxOutputTokens: appLimitsMatch ? parseInt(appLimitsMatch[2]) : 0,
-      providerMaxInputTokens: providerLimitsMatch ? parseInt(providerLimitsMatch[1]) : 0,
-      providerMaxOutputTokens: providerLimitsMatch ? parseInt(providerLimitsMatch[2]) : 0,
+      appMaxInputTokens: Number(appLimitsMatch?.[1] ?? 0),
+      appMaxOutputTokens: Number(appLimitsMatch?.[2] ?? 0),
+      providerMaxInputTokens: Number(providerLimitsMatch?.[1] ?? 0),
+      providerMaxOutputTokens: Number(providerLimitsMatch?.[2] ?? 0),
     };
 
     const features = extractFeaturesArray(block);
@@ -196,9 +192,17 @@ function extractNumberField(block: string, field: string): number | undefined {
   return m ? parseFloat(m[1]) : undefined;
 }
 
+function readCost(block: string, field: string): number {
+  const expression = new RegExp(`(?:^|,)${field}:([0-9.e+/-]+)(?:,|$)`).exec(block)?.[1];
+  if (!expression) return 0;
+  const [value, ...denominators] = expression.split("/").map(Number);
+  const cost = denominators.reduce((amount, divisor) => amount / divisor, value);
+  return Number.isFinite(cost) ? cost : 0;
+}
+
 function extractFeaturesArray(block: string): string[] {
   const features: string[] = [];
-  const re = /features:\s*\[([^\]]+)\]/;
+  const re = /features:\s*(?:new Set\(\s*)?\[([^\]]+)\]/;
   const m = re.exec(block);
   if (m) {
     const raw = m[1];
@@ -211,30 +215,13 @@ function extractFeaturesArray(block: string): string[] {
   return features;
 }
 
-function guessProvider(id: string): string {
-  const lower = id.toLowerCase();
-  if (lower.includes("claude") || lower.includes("anthropic")) return "Anthropic";
-  if (lower.includes("gpt") || lower.includes("o3") || lower.includes("o4") || lower.includes("openai")) return "OpenAI";
-  if (lower.includes("gemini") || lower.includes("imagen")) return "Google";
-  if (lower.includes("grok")) return "xAI";
-  if (lower.includes("deepseek")) return "DeepSeek";
-  if (lower.includes("llama")) return "Meta";
-  if (lower.includes("qwen")) return "Alibaba";
-  if (lower.includes("kimi") || lower.includes("moonshot")) return "Moonshot";
-  if (lower.includes("glm") || lower.includes("zhipu")) return "GLM";
-  if (lower.includes("mimo") || lower.includes("xiaomi")) return "Xiaomi";
-  if (lower.includes("minimax")) return "MiniMax";
-  if (lower.includes("ling") || lower.includes("inclusion")) return "InclusionAI";
-  return "Unknown";
-}
-
 async function fetchCatalog(): Promise<ModelCatalog | null> {
   try {
     const html = await fetchPageHtml();
     const chunks = extractJsChunks(html);
     if (chunks.length === 0) return null;
 
-    const prioritized = chunks.filter((c) => c.includes("main-") || c.includes("model-selector"));
+    const prioritized = chunks.filter((c) => c.includes("main-") || c.includes("model-selector") || c.includes("model-helpers"));
     const rest = chunks.filter((c) => !prioritized.includes(c));
     const ordered = [...prioritized, ...rest].slice(0, 12);
 
@@ -248,7 +235,7 @@ async function fetchCatalog(): Promise<ModelCatalog | null> {
       const isImageOnly = model.features.length > 0
         && model.features.every((f) => f === "images");
       if (isImageOnly) continue;
-      if (model.retiredOn) continue;
+      if (model.legacy || model.retiredOn) continue;
       byId.set(model.id, model);
     }
 
