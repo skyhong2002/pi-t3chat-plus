@@ -30,6 +30,7 @@
 - **Ephemeral requests** — agent turns no longer pile up as threads in your t3.chat sidebar.
 - **`PI_CODING_AGENT_DIR` support** — an isolated Pi install keeps its own t3.chat login.
 - **Local quota endpoint** — [`quota-server.ts`](#t3-code-usage-limits) serves your t3.chat limits on `127.0.0.1`, in the format [T3 Code](https://github.com/pingdotgg/t3code) reads as an HTTP usage source.
+- **Gateway mode** — [`proxy-server.ts`](#serve-t3chat-models-to-other-machines-gateway) runs the proxy standalone behind an OpenAI-compatible gateway, so Pi on other machines can use one t3.chat login without cookies of their own.
 
 ## Overview
 
@@ -186,6 +187,85 @@ Settings → Providers → Usage providers → **Add HTTP source**, URL `http://
 
 With `PI_T3CHAT_QUOTA_INSTANCE` set to the id of your Pi provider instance in T3 Code, the bars show under **Usage → Limits** and in the details of threads running on that provider.
 
+## Serve t3.chat models to other machines (gateway)
+
+One machine holds the t3.chat login and runs the proxy as a service; an OpenAI-compatible gateway (for example [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)) publishes its models; Pi on every other machine talks to the gateway.
+
+```
+Pi (gateway mode) → gateway  t3-<id>  →  proxy-server.ts (127.0.0.1:18320)  →  t3.chat
+                    Bearer client key      Bearer proxy key, bare <id>
+```
+
+### 1. Run the standalone proxy
+
+`proxy-server.ts` serves the same proxy Pi uses internally, without Pi:
+
+| Path | Auth | Purpose |
+|------|------|---------|
+| `GET /health` | none | `{"ok":true}` |
+| `GET /v1/models` | Bearer | t3.chat catalog ids (`claude-fable-5`, `gemini-4-neon`, …) |
+| `POST /v1/chat/completions` | Bearer | OpenAI Chat Completions, streaming or not |
+
+It listens on `127.0.0.1` only and exits if the port is taken (no fallback port). It refuses to start without a key of at least 32 characters. Logs go to stderr with timestamps and never contain the key or cookies.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `PI_T3CHAT_PROXY_PORT` | `18320` | Port on `127.0.0.1` |
+| `PI_T3CHAT_PROXY_KEY_FILE` | — | File whose first line is the bearer key (preferred; keep it `chmod 600`) |
+| `PI_T3CHAT_PROXY_KEY` | — | The key itself, when no key file is used |
+| `PI_CODING_AGENT_DIR` | — | Pi agent dir holding `pi-t3chat-auth/credentials.json` (defaults to `~/.config/pi-t3chat-auth`) |
+
+```bash
+umask 077; node -e 'console.log(require("crypto").randomBytes(32).toString("hex"))' > ~/.config/t3chat-proxy.key
+PI_T3CHAT_PROXY_KEY_FILE=~/.config/t3chat-proxy.key node proxy-server.ts
+```
+
+Upstream failures become real HTTP statuses while that is still possible: before the first streamed byte, a t3.chat 4xx is passed through with an OpenAI-style error body, and a t3.chat 5xx or network failure is a 502. The standalone `proxy-server.ts` answers **424** instead of any 5xx (502/503/500): the gateway's HAProxy marks an engine down on a single 5xx, and a t3.chat problem must not take every other model on that engine down with it. Streaming responses send their headers only once t3.chat produces its first event. An error after that ends the stream with an error chunk and `data: [DONE]`, never with an empty "successful" reply.
+
+### 2. Keep it running (macOS launchd)
+
+`scripts/install-agent.sh` installs either server as a launchd agent. It validates everything before it touches a running agent, waits for the old agent to unload, and removes the new one again if its health check does not come up.
+
+```bash
+scripts/install-agent.sh proxy --key-file ~/.config/t3chat-proxy.key   # [--port 18320] [--agent-dir DIR] [--node PATH]
+scripts/install-agent.sh proxy --key-file ~/.config/t3chat-proxy.key --dry-run   # print the plist only
+scripts/install-agent.sh proxy --uninstall
+```
+
+The proxy agent is `dev.pi-t3chat-plus.proxy` and logs to `~/Library/Logs/pi-t3chat-proxy.log`. `--key-file` must exist and must not be readable by group or others. Only its path goes into the plist, never the key. (`scripts/install-agent.sh quota …` installs the quota endpoint; `scripts/install-quota-agent.sh` still works and does the same.)
+
+### 3. Publish the models on the gateway as `t3-<id>`
+
+The convention is that the gateway exposes every t3.chat model as `t3-<id>` (`t3-claude-fable-5`, `t3-gemini-4-neon`), so t3.chat models never collide with models the gateway serves from other accounts. With CLIProxyAPI, an `openai-compatibility` entry does this:
+
+```yaml
+openai-compatibility:
+  - name: t3chat
+    base-url: http://127.0.0.1:18320/v1
+    api-key-entries:
+      - api-key: <contents of the proxy key file>
+    models:
+      - name: claude-fable-5
+        alias: t3-claude-fable-5
+```
+
+### 4. Point Pi at the gateway
+
+Set these where Pi runs. The extension then starts no local proxy and needs no t3.chat cookie:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `PI_T3CHAT_GATEWAY_URL` | — | Gateway base URL, e.g. `http://127.0.0.1:8317/v1`. Setting it turns on gateway mode |
+| `PI_T3CHAT_GATEWAY_KEY_FILE` | `~/.config/ai-gateway/t3-client.key` | File holding the gateway client key |
+
+The `t3chat` provider then lists the gateway's `/v1/models` ids that start with `t3-`. The context window, name and reasoning flag come from t3.chat's public model catalog, looked up by the id without `t3-` (no login is needed for this). If the gateway is unreachable when Pi starts, the provider is registered with no models and a warning; `t3chat-refresh` loads them later without a restart. `/login t3chat` is not needed. `t3chat-status` shows credits only when this machine also has a local login; otherwise it tells you that quota lives on the gateway host.
+
+### Limitations
+
+- **Text-based tool protocol.** Tools still go through the prompt-injected `tool:` block protocol described in [Tool Calling](#tool-calling), not native function calling. Models occasionally emit malformed blocks or narrate instead of calling.
+- **Lossy tool schemas.** Only each tool's name, its description (cut to 160 characters) and its top-level argument names reach the model. Argument types, nested objects, enums and other JSON Schema constraints are dropped and not enforced.
+- **Approximate usage.** `usage` token counts are estimated from text length; t3.chat does not report real token counts. Use them for rough budgeting, not billing.
+
 ## TLS Impersonation
 
 t3.chat blocks requests with non-browser TLS fingerprints. This extension uses [wreq-js](https://github.com/sqdshguy/wreq-js) — a Node.js/TypeScript HTTP client powered by native Rust [wreq](https://github.com/0x676e67/wreq) bindings — to impersonate Chrome 142's TLS/JA3/HTTP2 fingerprint on every request.
@@ -205,7 +285,10 @@ pi-t3chat-plus/
 ├── usage.ts     — Credit tracking via tRPC endpoints
 ├── quota.ts     — t3.chat usage → T3 Code HTTP quota format
 ├── quota-server.ts — Standalone loopback quota endpoint
-├── scripts/install-quota-agent.sh — macOS launchd installer for the quota endpoint
+├── proxy-server.ts — Standalone t3.chat upstream proxy for a gateway
+├── gateway.ts   — Gateway mode: t3- model list from an OpenAI-compatible gateway
+├── scripts/install-agent.sh — macOS launchd installer (quota | proxy)
+├── scripts/install-quota-agent.sh — Compatibility wrapper for install-agent.sh quota
 ├── test/        — node --test suite
 ├── auth.ts      — Cookie-based credential storage
 ├── config.ts    — Chat config options
