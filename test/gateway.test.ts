@@ -97,3 +97,11 @@ test("fetches /models with the key and surfaces HTTP failures", async () => {
   const denied = async () => ({ ok: false, status: 401, json: async () => ({}) });
   await assert.rejects(fetchGatewayModelIds(config, "secret", { fetchFn: denied }), /HTTP 401/);
 });
+
+test("t3ModelIds ignores gateway account-prefixed ids that merely start with t3-", async () => {
+  const { t3ModelIds } = await import("../gateway.ts");
+  assert.deepEqual(
+    t3ModelIds({ data: [{ id: "t3-gpt-6.2-sol" }, { id: "t3-codex-gwenyth/gpt-6.2-sol" }, { id: "sky-fast" }] }),
+    ["t3-gpt-6.2-sol"],
+  );
+});

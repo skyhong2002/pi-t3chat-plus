@@ -93,7 +93,10 @@ export function t3ModelIds(body: unknown): string[] {
   const ids: string[] = [];
   for (const entry of data) {
     const id = (entry as { id?: unknown })?.id;
-    if (typeof id === "string" && id.startsWith(GATEWAY_MODEL_PREFIX) && id.length > GATEWAY_MODEL_PREFIX.length && !ids.includes(id)) {
+    // t3.chat ids never contain "/", while gateway account prefixes do
+    // (e.g. "t3-codex-gwenyth/gpt-6.2-sol"), so those are not t3.chat models.
+    if (typeof id === "string" && id.startsWith(GATEWAY_MODEL_PREFIX) && id.length > GATEWAY_MODEL_PREFIX.length
+        && !id.includes("/") && !ids.includes(id)) {
       ids.push(id);
     }
   }
