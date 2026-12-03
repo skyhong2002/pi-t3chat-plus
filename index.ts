@@ -150,7 +150,13 @@ export default async function (pi: ExtensionAPI) {
         parts.push(`Balance: ${customer.balance.toFixed(2)} credits`);
         parts.push(`Tier: ${subscription.subTier}`);
         if (subscription.isPaid) parts.push("Paid");
-        parts.push(`Monthly usage: ${(100 - customer.usageMonthPercentage).toFixed(1)}% remaining`);
+        const resetIn = (ms: number | undefined) => {
+          if (!ms) return "";
+          const mins = Math.max(0, Math.round((ms - Date.now()) / 60000));
+          return mins >= 1440 ? `, resets in ${Math.round(mins / 1440)}d` : `, resets in ${Math.floor(mins / 60)}h${mins % 60}m`;
+        };
+        parts.push(`4h base: ${customer.usageFourHourPercentage.toFixed(1)}% used${resetIn(customer.usageFourHourNextResetAt)}`);
+        parts.push(`Monthly: ${customer.usageMonthPercentage.toFixed(1)}% used${resetIn(customer.usageMonthNextResetAt)}`);
         ctx.ui.notify(`t3.chat: ${parts.join(" | ")}`, "info");
       } catch (e) {
         ctx.ui.notify(`t3.chat: authenticated but status fetch failed: ${e instanceof Error ? e.message : String(e)}`, "warning");

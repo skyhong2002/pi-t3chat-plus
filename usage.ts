@@ -15,14 +15,26 @@
  */
 
 const T3_BASE = "https://t3.chat";
+/** Upper bound for one tRPC request, so a hung connection is dropped. */
+const TRPC_TIMEOUT_MS = 15_000;
 
 export interface CustomerData {
   balance: number;
   usageFourHourPercentage: number;
   usageMonthPercentage: number;
   usagePeriodPercentage: number;
+  /** Epoch milliseconds when the 4-hour base allowance refills. */
+  usageFourHourNextResetAt?: number;
+  /** Epoch milliseconds when the monthly allowance refills. */
+  usageMonthNextResetAt?: number;
+  usageBand?: string;
   subTier?: string;
   isPaid?: boolean;
+}
+
+function optionalEpoch(value: unknown): number | undefined {
+  const n = Number(value);
+  return value !== null && value !== undefined && Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
 export interface SubscriptionData {
@@ -75,6 +87,41 @@ function buildTrpcUrl(procedure: string, input: Record<string, unknown> | null):
   }
   const encoded = encodeURIComponent(JSON.stringify(payload));
   return `${T3_BASE}/api/trpc/${procedure}?batch=1&input=${encoded}`;
+}
+
+/**
+ * Finds the first object (pre-order) in a tRPC response that satisfies `match`.
+ *
+ * Handles plain batch JSON and the streamed JSONL batch format, where the value
+ * sits deep inside positional chunk arrays such as `{"json":[2,0,[[{...}]]]}`.
+ */
+export function findTrpcObject(
+  body: string,
+  match: (value: Record<string, unknown>) => boolean,
+): Record<string, unknown> | null {
+  const roots: unknown[] = [];
+  try {
+    roots.push(JSON.parse(body));
+  } catch {
+    for (const line of body.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        roots.push(JSON.parse(trimmed));
+      } catch {}
+    }
+  }
+  const stack = roots.reverse();
+  while (stack.length > 0) {
+    const value = stack.pop();
+    if (!value || typeof value !== "object") continue;
+    if (!Array.isArray(value) && match(value as Record<string, unknown>)) {
+      return value as Record<string, unknown>;
+    }
+    const children = Array.isArray(value) ? value : Object.values(value);
+    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+  }
+  return null;
 }
 
 function extractTrpcResult(body: string): Record<string, unknown> | null {
@@ -168,13 +215,13 @@ async function trpcCall(
   try {
     const wreq = await import("wreq-js");
     if (typeof wreq.fetch === "function") {
-      wreqResp = await wreq.fetch(url, { method: "GET", headers, browser: "chrome_142" });
+      wreqResp = await wreq.fetch(url, { method: "GET", headers, browser: "chrome_142", timeout: TRPC_TIMEOUT_MS });
     }
   } catch {}
   if (wreqResp) {
     resp = wreqResp;
   } else {
-    const fetchResp = await fetch(url, { method: "GET", headers });
+    const fetchResp = await fetch(url, { method: "GET", headers, signal: AbortSignal.timeout(TRPC_TIMEOUT_MS) });
     resp = { ok: fetchResp.ok, status: fetchResp.status, text: () => fetchResp.text() };
   }
 
@@ -187,14 +234,16 @@ async function trpcCall(
 
 export async function getCustomerData(cookies: string): Promise<CustomerData> {
   const body = await trpcCall(cookies, "getCustomerData", { sessionId: null }, true);
-  
-  const result = extractTrpcResult(body);
+  const result = findTrpcObject(body, (o) => "usageFourHourPercentage" in o || "balance" in o);
   if (!result) throw new Error("Failed to parse getCustomerData response");
   return {
     balance: Number(result.balance ?? 0),
     usageFourHourPercentage: Number(result.usageFourHourPercentage ?? 0),
     usageMonthPercentage: Number(result.usageMonthPercentage ?? 0),
     usagePeriodPercentage: Number(result.usagePeriodPercentage ?? 0),
+    usageFourHourNextResetAt: optionalEpoch(result.usageFourHourNextResetAt),
+    usageMonthNextResetAt: optionalEpoch(result.usageMonthNextResetAt),
+    usageBand: typeof result.usageBand === "string" ? result.usageBand : undefined,
     subTier: result.subTier as string | undefined,
     isPaid: result.isPaid as boolean | undefined,
   };
@@ -202,7 +251,7 @@ export async function getCustomerData(cookies: string): Promise<CustomerData> {
 
 export async function getSubscriptionData(cookies: string): Promise<SubscriptionData> {
   const body = await trpcCall(cookies, "getSubscriptionData", null, false);
-  const result = extractTrpcResult(body);
+  const result = findTrpcObject(body, (o) => "isPaid" in o || "subTier" in o);
   if (!result) throw new Error("Failed to parse getSubscriptionData response");
   return {
     isPaid: Boolean(result.isPaid ?? false),
