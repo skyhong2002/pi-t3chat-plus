@@ -108,7 +108,7 @@ function mapSSEEvent(ev: SSEEvent): ChatEvent | null {
 }
 
 export async function* streamChat(req: ChatRequest): AsyncGenerator<ChatEvent> {
-  const threadId = req.threadId ?? crypto.randomUUID();
+  const threadId = `ephemeral:${req.threadId ?? crypto.randomUUID()}`;
   const cfg = req.config ?? defaultConfig();
   const body = JSON.stringify({
     messages: buildMessagesPayload(req.messages),
@@ -148,7 +148,8 @@ export async function* streamChat(req: ChatRequest): AsyncGenerator<ChatEvent> {
       timezone: "America/New_York",
       locale: "en-US",
     },
-    isEphemeral: false,
+    isEphemeral: true,
+    streamId: `STREAM:${crypto.randomUUID()}`,
   });
 
   const timeoutController = new AbortController();
